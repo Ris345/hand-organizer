@@ -1,0 +1,19 @@
+services:
+  dev:
+    build: .
+    image: hand-organizer:dev
+    container_name: hand-organizer-dev
+    working_dir: /app
+    volumes:
+      - .:/app
+    command: ["python", "-m", "pytest", "tests/", "-v"]
+
+  shell:
+    image: hand-organizer:dev
+    container_name: hand-organizer-shell
+    working_dir: /app
+    volumes:
+      - .:/app
+    command: ["bash"]
+    stdin_open: true
+    tty: true

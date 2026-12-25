@@ -1,0 +1,70 @@
+"""Mode-switch FSM: toggle between cursor mode and keyboard mode.
+
+Enter keyboard mode: both hands show an open palm continuously for
+`enter_hold_ms`. Exit back to cursor mode: either hand shows a fist for
+`exit_hold_ms`. The two modes are mutually exclusive.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+
+Mode = Literal["cursor", "keyboard"]
+
+
+@dataclass
+class ModeSwitch:
+    enter_hold_ms: int
+    exit_hold_ms: int
+    # How long a mis-detected frame is tolerated before the hold timer
+    # resets. The underlying pose detector flickers across 1–2 frames at
+    # transitions; without this, the keyboard entry gesture is nearly
+    # impossible to hold continuously.
+    flicker_grace_ms: int = 200
+    mode: Mode = "cursor"
+    _enter_since_ms: float | None = None
+    _enter_last_ok_ms: float | None = None
+    _exit_since_ms: float | None = None
+    _exit_last_ok_ms: float | None = None
+
+    def step(self, *, now_ms: float, left_present: bool, right_present: bool
+             ) -> Mode:
+        """Two hands → keyboard; fewer → cursor.
+
+        `flicker_grace_ms` applies to BOTH directions: a brief loss or
+        appearance of a hand doesn't flap the mode.
+        """
+        two_hands = left_present and right_present
+        target: Mode = "keyboard" if two_hands else "cursor"
+        if target == self.mode:
+            self._enter_since_ms = None
+            self._exit_since_ms = None
+            return self.mode
+
+        # Transition pending: require `flicker_grace_ms` of consistent
+        # target before switching, to absorb one-frame dropouts.
+        if target == "keyboard":
+            self._exit_since_ms = None
+            if self._enter_since_ms is None:
+                self._enter_since_ms = now_ms
+            elif (now_ms - self._enter_since_ms) >= self.flicker_grace_ms:
+                self.mode = "keyboard"
+                self._enter_since_ms = None
+        else:
+            self._enter_since_ms = None
+            if self._exit_since_ms is None:
+                self._exit_since_ms = now_ms
+            elif (now_ms - self._exit_since_ms) >= self.flicker_grace_ms:
+                self.mode = "cursor"
+                self._exit_since_ms = None
+        return self.mode
+
+    def progress(self, now_ms: float) -> float:
+        """0..1 progress of the pending transition, for progress UI."""
+        grace = max(1, self.flicker_grace_ms)
+        if self.mode == "cursor" and self._enter_since_ms is not None:
+            return min(1.0, (now_ms - self._enter_since_ms) / grace)
+        if self.mode == "keyboard" and self._exit_since_ms is not None:
+            return min(1.0, (now_ms - self._exit_since_ms) / grace)
+        return 0.0
