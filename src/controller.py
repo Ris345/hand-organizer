@@ -78,7 +78,7 @@ class Controller(QObject):
 
         self._mouse = MouseAdapter()
         self._keyboard_adapter = KeyboardAdapter()
-        self._swipe = SwipeTracker()
+        self._swipe = SwipeTracker(allowed_directions="both")
         self._pending_swipe_dir: Optional[str] = None
         self._mode_change_pinch_mute_until_ms: float = 0.0
         self._pending_double_click: Optional[tuple[float, float]] = None
@@ -325,24 +325,53 @@ class Controller(QObject):
             )
             if three_active:
                 tcx, _tcy = swipe_fingers_centroid(lms)
-                swipe_dir = self._swipe.update(now_ms, True, flip_x(tcx))
-                print(f"[swipe] 4-finger posture active, cx={flip_x(tcx):.3f}", flush=True)
+                flipped = flip_x(tcx)
+                swipe_dir = self._swipe.update(now_ms, True, flipped)
+                # Per-frame rich log: raw cx, smoothed sx, stroke state,
+                # current travel-from-start. Lets you see at a glance
+                # what the tracker is thinking without decoding behavior
+                # from fire events alone.
+                sx = self._swipe._smoothed_cx
+                sdir = self._swipe._stroke_dir
+                sstart = self._swipe._stroke_start
+                speak = self._swipe._stroke_peak
+                travel = None
+                if sdir == "right" and sstart is not None and speak is not None:
+                    travel = speak - sstart
+                elif sdir == "left" and sstart is not None and speak is not None:
+                    travel = sstart - speak
+                sx_s = f"{sx:.3f}" if sx is not None else "-"
+                st_s = f"{sstart:.3f}" if sstart is not None else "-"
+                pk_s = f"{speak:.3f}" if speak is not None else "-"
+                tr_s = f"{travel:.3f}" if travel is not None else "-"
+                print(f"[swipe] cx={flipped:.3f} sx={sx_s} dir={sdir} "
+                      f"start={st_s} peak={pk_s} travel={tr_s}",
+                      flush=True)
+                if self._swipe._reversal_this_frame:
+                    print(f"[swipe-reversal] now={sdir} new_start={st_s} "
+                          f"sx={sx_s}", flush=True)
             else:
                 self._swipe.update(now_ms, False, None)
-                # Throttled diagnostic for why the swipe posture isn't
-                # matching, when the FSM is ACTIVE (so we're in a state
-                # where swipe COULD fire).
+                # Diagnostic for why the swipe posture isn't matching —
+                # deduped: re-log only when the failure reason or key
+                # metric changes, instead of printing every ~400ms.
                 if self._fsm.state.name == "ACTIVE" and not other_present:
-                    _last = getattr(self, "_last_swipe_fail_log_ms", 0.0)
-                    if now_ms - _last > 400:
-                        self._last_swipe_fail_log_ms = now_ms
-                        ext = metrics["extended"]
-                        d_im = metrics["d_im"]
-                        d_mr = metrics["d_mr"]
-                        d_rp = metrics["d_rp"]
+                    reason = metrics["reason"]
+                    d_im = metrics["d_im"]
+                    d_mr = metrics["d_mr"]
+                    d_rp = metrics["d_rp"]
+                    # Bucket distances to 0.05 so tiny drift doesn't
+                    # retrigger the log.
+                    sig = (reason,
+                           None if d_im is None else round(d_im * 20) / 20,
+                           None if d_mr is None else round(d_mr * 20) / 20,
+                           None if d_rp is None else round(d_rp * 20) / 20)
+                    if sig != getattr(self, "_last_swipe_fail_sig", None):
+                        self._last_swipe_fail_sig = sig
                         dists = (f"d_im={d_im:.2f} d_mr={d_mr:.2f} d_rp={d_rp:.2f}"
                                  if d_im is not None else "(fingers not all extended)")
-                        print(f"[swipe-fail] reason={metrics['reason']} "
+                        ext = metrics["extended"]
+                        print(f"[swipe-fail] reason={reason} "
                               f"ext={ext} {dists}", flush=True)
 
             nx, ny = landmarks_norm[INDEX_MCP]

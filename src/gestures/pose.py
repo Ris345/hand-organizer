@@ -100,7 +100,9 @@ def swipe_fingers_metrics(landmarks: Sequence) -> dict:
     d_im = math.hypot(i.x - m.x, i.y - m.y) / hand_size
     d_mr = math.hypot(m.x - r.x, m.y - r.y) / hand_size
     d_rp = math.hypot(r.x - pk.x, r.y - pk.y) / hand_size
-    ok = d_im < 0.22 and d_mr < 0.22 and d_rp < 0.26
+    # d_rp tolerance is wider than d_im/d_mr because the pinky splays
+    # naturally even on a "fingers together" swipe posture.
+    ok = d_im < 0.22 and d_mr < 0.22 and d_rp < 0.32
     return {"ok": ok,
             "reason": None if ok else "tips_not_bunched",
             "extended": extended,
