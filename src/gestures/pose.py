@@ -72,15 +72,25 @@ def is_open_palm_lenient(landmarks: Sequence) -> bool:
 
 
 def swipe_fingers_together(landmarks: Sequence) -> bool:
-    """Index, middle, ring, pinky all extended AND tips bunched together.
-    Matches the trackpad four-finger swipe posture.
+    """Index, middle, ring, pinky all extended AND tips bunched together."""
+    return swipe_fingers_metrics(landmarks)["ok"]
+
+
+def swipe_fingers_metrics(landmarks: Sequence) -> dict:
+    """Diagnostic variant. Returns the raw tip-distance ratios + which
+    sub-check failed so we can see why a gesture isn't detecting as
+    a swipe posture.
     """
     index_ext = _finger_extended(_lm(landmarks, INDEX_TIP), _lm(landmarks, INDEX_PIP))
     mid_ext = _finger_extended(_lm(landmarks, MIDDLE_TIP), _lm(landmarks, MIDDLE_PIP))
     ring_ext = _finger_extended(_lm(landmarks, RING_TIP), _lm(landmarks, RING_PIP))
     pinky_ext = _finger_extended(_lm(landmarks, PINKY_TIP), _lm(landmarks, PINKY_PIP))
+    extended = {"index": index_ext, "middle": mid_ext,
+                "ring": ring_ext, "pinky": pinky_ext}
     if not (index_ext and mid_ext and ring_ext and pinky_ext):
-        return False
+        return {"ok": False, "reason": "finger_not_extended",
+                "extended": extended,
+                "d_im": None, "d_mr": None, "d_rp": None}
     a, b = _lm(landmarks, WRIST), _lm(landmarks, INDEX_MCP)
     hand_size = math.hypot(a.x - b.x, a.y - b.y) or 1e-6
     i = _lm(landmarks, INDEX_TIP)
@@ -90,8 +100,11 @@ def swipe_fingers_together(landmarks: Sequence) -> bool:
     d_im = math.hypot(i.x - m.x, i.y - m.y) / hand_size
     d_mr = math.hypot(m.x - r.x, m.y - r.y) / hand_size
     d_rp = math.hypot(r.x - pk.x, r.y - pk.y) / hand_size
-    # All adjacent tips within ~22% of hand size.
-    return d_im < 0.22 and d_mr < 0.22 and d_rp < 0.26
+    ok = d_im < 0.22 and d_mr < 0.22 and d_rp < 0.26
+    return {"ok": ok,
+            "reason": None if ok else "tips_not_bunched",
+            "extended": extended,
+            "d_im": d_im, "d_mr": d_mr, "d_rp": d_rp}
 
 
 def swipe_fingers_centroid(landmarks: Sequence) -> tuple[float, float]:

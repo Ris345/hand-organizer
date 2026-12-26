@@ -17,11 +17,12 @@ Mode = Literal["cursor", "keyboard"]
 class ModeSwitch:
     enter_hold_ms: int
     exit_hold_ms: int
-    # How long a mis-detected frame is tolerated before the hold timer
-    # resets. The underlying pose detector flickers across 1–2 frames at
-    # transitions; without this, the keyboard entry gesture is nearly
-    # impossible to hold continuously.
-    flicker_grace_ms: int = 200
+    # How long the "target" mode must persist before we switch.
+    # Asymmetric so entering keyboard is snappy but a transient one-hand
+    # loss (very common while typing) doesn't kick you back to cursor.
+    flicker_grace_ms: int = 200          # back-compat default
+    enter_debounce_ms: int | None = None  # falls back to flicker_grace_ms
+    exit_debounce_ms: int | None = None   # falls back to flicker_grace_ms
     mode: Mode = "cursor"
     _enter_since_ms: float | None = None
     _enter_last_ok_ms: float | None = None
@@ -44,18 +45,20 @@ class ModeSwitch:
 
         # Transition pending: require `flicker_grace_ms` of consistent
         # target before switching, to absorb one-frame dropouts.
+        enter_ms = self.enter_debounce_ms if self.enter_debounce_ms is not None else self.flicker_grace_ms
+        exit_ms = self.exit_debounce_ms if self.exit_debounce_ms is not None else self.flicker_grace_ms
         if target == "keyboard":
             self._exit_since_ms = None
             if self._enter_since_ms is None:
                 self._enter_since_ms = now_ms
-            elif (now_ms - self._enter_since_ms) >= self.flicker_grace_ms:
+            elif (now_ms - self._enter_since_ms) >= enter_ms:
                 self.mode = "keyboard"
                 self._enter_since_ms = None
         else:
             self._enter_since_ms = None
             if self._exit_since_ms is None:
                 self._exit_since_ms = now_ms
-            elif (now_ms - self._exit_since_ms) >= self.flicker_grace_ms:
+            elif (now_ms - self._exit_since_ms) >= exit_ms:
                 self.mode = "cursor"
                 self._exit_since_ms = None
         return self.mode

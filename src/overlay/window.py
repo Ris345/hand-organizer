@@ -83,33 +83,96 @@ class OverlayWindow(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        QTimer.singleShot(0, self._apply_macos_window_tweaks)
+        QTimer.singleShot(100, self._apply_macos_window_tweaks)
+        # Fast poll — Space switches via Hammerspoon don't trigger any
+        # Qt event, so without this the overlay lags the new Space by
+        # up to one tick. 200ms is fast enough to feel instant.
+        if not hasattr(self, "_space_fix_timer"):
+            self._space_fix_timer = QTimer(self)
+            self._space_fix_timer.setInterval(200)
+            self._space_fix_timer.timeout.connect(self._apply_macos_window_tweaks)
+            self._space_fix_timer.start()
+
+    def window_number(self) -> int | None:
+        """Return the CGWindowID of this overlay's NSWindow, if we can
+        resolve it. This bypasses Accessibility and is what Hammerspoon's
+        `hs.spaces.moveWindowToSpace` wants."""
+        try:
+            import objc  # type: ignore
+            view = objc.objc_object(c_void_p=int(self.winId()))
+            nsw = view.window()
+            if nsw is None:
+                return None
+            return int(nsw.windowNumber())
+        except Exception:
+            return None
+
+    def follow_to_current_space(self) -> None:
+        """Multi-mechanism pull onto the now-active Space.
+
+        We can't trust any single approach on Sequoia, so we fire all of
+        them and log what each returned:
+          1. Qt-side: raise_() + repaint()
+          2. Native per-widget NSWindow: re-apply tweaks + orderFront
+          3. Every NSApp window: orderFrontRegardless
+        """
+        self.raise_()
+        self.repaint()
         self._apply_macos_window_tweaks()
+        n_front = 0
+        try:
+            from AppKit import NSApp  # type: ignore
+            for w in NSApp.windows():
+                try:
+                    w.orderFrontRegardless()
+                    n_front += 1
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f"[overlay] follow NSApp walk failed: {e}", flush=True)
+        print(f"[overlay] follow → raised Qt + ordered {n_front} NSApp windows",
+              flush=True)
 
     def _apply_macos_window_tweaks(self) -> None:
         try:
             from AppKit import (  # type: ignore
-                NSApp,
-                NSFloatingWindowLevel,
+                NSScreenSaverWindowLevel,
                 NSWindowCollectionBehaviorCanJoinAllSpaces,
                 NSWindowCollectionBehaviorFullScreenAuxiliary,
-                NSWindowCollectionBehaviorStationary,
                 NSWindowCollectionBehaviorIgnoresCycle,
             )
+            import objc  # type: ignore
         except Exception:
             return
         behavior = (
             NSWindowCollectionBehaviorCanJoinAllSpaces
             | NSWindowCollectionBehaviorFullScreenAuxiliary
-            | NSWindowCollectionBehaviorStationary
             | NSWindowCollectionBehaviorIgnoresCycle
         )
-        for w in NSApp.windows():
-            try:
-                w.setIgnoresMouseEvents_(True)
-                w.setLevel_(NSFloatingWindowLevel)
-                w.setCollectionBehavior_(behavior)
-            except Exception:
-                pass
+        # Resolve the one NSWindow that backs THIS widget — not every
+        # Qt-internal window — via the NSView pointer from winId().
+        try:
+            view = objc.objc_object(c_void_p=int(self.winId()))
+            ns_window = view.window()
+        except Exception as e:
+            print(f"[overlay] could not resolve NSWindow: {e}", flush=True)
+            return
+        if ns_window is None:
+            return
+        try:
+            ns_window.setIgnoresMouseEvents_(True)
+            ns_window.setLevel_(NSScreenSaverWindowLevel)
+            ns_window.setCollectionBehavior_(behavior)
+            ns_window.setHidesOnDeactivate_(False)
+            ns_window.orderFrontRegardless()
+            if not getattr(self, "_logged_tweaks", False):
+                self._logged_tweaks = True
+                print(f"[overlay] cursor panel: level={ns_window.level()} "
+                      f"behavior={ns_window.collectionBehavior()}",
+                      flush=True)
+        except Exception as e:
+            print(f"[overlay] tweak failed: {e}", flush=True)
 
     # ----- setters -----
     def set_landmarks(self, landmarks_px: Optional[list[tuple[float, float]]]) -> None:
@@ -152,10 +215,10 @@ class OverlayWindow(QWidget):
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         w, h = self.width(), self.height()
 
-        # Panel geometry — right-side, generous padding.
+        # Panel geometry — left-side, generous padding.
         panel_w = 460
         panel_h = min(640, int(h * 0.75))
-        x0 = w - panel_w - 32
+        x0 = 32
         y0 = int((h - panel_h) / 2)
         # Decay engage flash based on real elapsed time (~500ms linear).
         import time as _t

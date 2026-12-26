@@ -34,12 +34,45 @@ class Config:
 
     which_hand: str = "Right"
 
+    # Space-switch dispatch.
+    #   "hammerspoon" → shell out to `hs -c hs.spaces.*`. The only
+    #                   method that actually works on macOS Sequoia
+    #                   without a bound keyboard shortcut. DEFAULT.
+    #                   One-time setup: `brew install --cask hammerspoon`
+    #                   then launch Hammerspoon.app once.
+    #   "gesture"     → synthesize CGEvent swipe. Gets filtered by
+    #                   WindowServer on Sequoia (kept for older macOS).
+    #   "hotkey"      → post a keyboard shortcut. Requires the shortcut
+    #                   to be bound under Mission Control in Settings.
+    #   "private"     → undocumented SkyLight data-switch; no animation
+    #                   on Sequoia for non-system processes.
+    space_switch_method: str = "hammerspoon"
+    # The shortcut to post. Must match whatever's actually bound in
+    # System Settings → Keyboard → Keyboard Shortcuts → Mission Control.
+    # Ctrl+Left / Ctrl+Right is the macOS default, but Sequoia sometimes
+    # hides those rows; if yours doesn't exist, bind a free combo there
+    # (e.g. Ctrl+Option+Left/Right) and set the same string here.
+    space_switch_hotkey_left: str = "ctrl+left"
+    space_switch_hotkey_right: str = "ctrl+right"
+
     # Two-hand tracking (keyboard mode needs both hands).
     num_hands: int = 2
 
     # Mode-switch gestures.
     keyboard_enter_palms_hold_ms: int = 400
     keyboard_exit_fist_hold_ms: int = 200
+    # Debounce for the "two hands → keyboard, else cursor" rule.
+    # Entering is snappy; exiting tolerates a long dropout so a hand
+    # momentarily leaving the frame doesn't boot you out mid-typing.
+    # Cursor mode is the stable default. Keyboard mode requires a
+    # deliberate sustained two-hand gesture to enter, and drops back
+    # to cursor quickly if either hand disappears. This prevents
+    # accidental 2nd-hand detections from breaking cursor+swipe use.
+    mode_enter_debounce_ms: int = 800
+    mode_exit_debounce_ms: int = 400
+    # After any mode switch, swallow pinch events for this window so a
+    # hand just returning to frame can't fire a click.
+    mode_change_pinch_mute_ms: int = 350
 
     # Keyboard modifiers.
     shift_double_tap_window_ms: int = 350

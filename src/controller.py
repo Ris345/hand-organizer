@@ -7,6 +7,7 @@ Thread safety:
 """
 from __future__ import annotations
 
+import os
 import queue
 import threading
 import time
@@ -19,13 +20,20 @@ from .config import CFG
 from .coords import dead_zone_map, flip_x
 from .gestures.filters import OneEuro2D
 from .gestures.fsm import FSM, Intent, Observation, State
-from .gestures.pinch import PinchLatch, middle_pinch_ratio, pinch_ratio
+from .gestures.pinch import DualPinch, PinchLatch, middle_pinch_ratio, pinch_ratio
 from .gestures.mode import ModeSwitch
 from .gestures.pose import (
     INDEX_MCP, INDEX_TIP, is_fist, is_open_palm, is_open_palm_lenient,
-    swipe_fingers_centroid, swipe_fingers_together,
+    swipe_fingers_centroid, swipe_fingers_metrics, swipe_fingers_together,
 )
 from .gestures.swipe import SwipeTracker
+from .input.macos_gesture import swipe as swipe_gesture
+from .input.macos_hammerspoon import (
+    move_window_ids_to_current_space as hs_move_window_ids,
+    switch_space as hs_switch_space,
+    switch_space_and_move_windows as hs_switch_and_move,
+)
+from .input.macos_hotkey import send_hotkey
 from .input.macos_keyboard import KeyboardAdapter
 from .input.macos_mouse import MouseAdapter
 from .input.macos_spaces import switch_space
@@ -72,11 +80,14 @@ class Controller(QObject):
         self._keyboard_adapter = KeyboardAdapter()
         self._swipe = SwipeTracker()
         self._pending_swipe_dir: Optional[str] = None
-        self._pending_right_click: Optional[tuple[float, float]] = None
+        self._mode_change_pinch_mute_until_ms: float = 0.0
+        self._pending_double_click: Optional[tuple[float, float]] = None
         self._filter = OneEuro2D(CFG.one_euro_min_cutoff, CFG.one_euro_beta)
-        self._pinch = PinchLatch(CFG.pinch_down_ratio, CFG.pinch_up_ratio, CFG.pinch_debounce_ms)
-        # Thumb+middle-finger pinch → right-click (cursor mode, ACTIVE only).
-        self._mid_pinch = PinchLatch(CFG.pinch_down_ratio, CFG.pinch_up_ratio, CFG.pinch_debounce_ms)
+        # Mutually-exclusive detector for thumb+index (left-click/drag) and
+        # thumb+middle (right-click). The lockout prevents spurious index
+        # triggers when the user intends a middle-finger pinch.
+        self._dual_pinch = DualPinch(
+            CFG.pinch_down_ratio, CFG.pinch_up_ratio, CFG.pinch_debounce_ms)
         # Per-hand pinch latches for keyboard mode.
         self._kb_pinch: dict[str, PinchLatch] = {
             "Left": PinchLatch(CFG.pinch_down_ratio, CFG.pinch_up_ratio, CFG.pinch_debounce_ms),
@@ -85,6 +96,8 @@ class Controller(QObject):
         self._mode_switch = ModeSwitch(
             enter_hold_ms=CFG.keyboard_enter_palms_hold_ms,
             exit_hold_ms=CFG.keyboard_exit_fist_hold_ms,
+            enter_debounce_ms=CFG.mode_enter_debounce_ms,
+            exit_debounce_ms=CFG.mode_exit_debounce_ms,
         )
         self._kb_layout: list[Key] = build_layout()
         self._kb_state = ModifierState(double_tap_window_ms=CFG.shift_double_tap_window_ms)
@@ -133,6 +146,23 @@ class Controller(QObject):
                 "lms": lms,
             }
 
+        # Throttled "what MediaPipe sees" log so we can tell apart "no hand
+        # in frame" vs "hand there but pose not matching".
+        _last = getattr(self, "_last_hand_seen_log_ms", 0.0)
+        if now_ms - _last > 500:
+            self._last_hand_seen_log_ms = now_ms
+            l = pose["Left"]
+            r = pose["Right"]
+            if l["present"] or r["present"]:
+                def _summ(p):
+                    return f"palm={p['palm']} palm_len={p['palm_lenient']} fist={p['fist']}"
+                print(f"[hand] L(present={l['present']}) R(present={r['present']}) "
+                      f"L:{_summ(l) if l['present'] else '-'} "
+                      f"R:{_summ(r) if r['present'] else '-'}",
+                      flush=True)
+            else:
+                print("[hand] no hand detected", flush=True)
+
         new_mode = self._mode_switch.step(
             now_ms=now_ms,
             left_present=pose["Left"]["present"],
@@ -140,6 +170,8 @@ class Controller(QObject):
         )
         mode_changed = new_mode != self._last_mode
         self._last_mode = new_mode
+        if mode_changed:
+            self._mode_change_pinch_mute_until_ms = now_ms + CFG.mode_change_pinch_mute_ms
 
 
         kb_fingers_screen: dict[str, tuple[float, float]] = {}
@@ -166,11 +198,28 @@ class Controller(QObject):
                 ny = mcp.y
                 kb_fingers_screen[label] = (nx, ny)
                 pr = pinch_ratio(lms)
+                # Throttled visibility into what the pinch latch is seeing.
+                last_key = f"_last_kb_log_{label}"
+                last = getattr(self, last_key, 0.0)
+                if now_ms - last > 400:
+                    setattr(self, last_key, now_ms)
+                    print(f"[kb-pinch] {label} r={pr:.2f} "
+                          f"active={self._kb_pinch[label].active} "
+                          f"(down<{CFG.pinch_down_ratio}, up>{CFG.pinch_up_ratio})",
+                          flush=True)
                 event = self._kb_pinch[label].update(pr, now_ms)
+                if event is not None:
+                    print(f"[kb] {label} pinch {event} r={pr:.2f} "
+                          f"cam=({nx:.2f},{ny:.2f})", flush=True)
                 if event == "down":
                     press = self._resolve_keyboard_press(label, nx, ny, now_ms)
                     if press is not None:
                         kb_presses.append(press)
+                        print(f"[kb]   → press {press.kind}={press.value!r}",
+                              flush=True)
+                    else:
+                        print(f"[kb]   → miss (no key at cam {nx:.2f},{ny:.2f})",
+                              flush=True)
 
             # Build an empty intent snapshot for the cursor path.
             # Still refresh FPS and push a snapshot so the overlay updates.
@@ -267,8 +316,10 @@ class Controller(QObject):
             # open palm doesn't fire Ctrl+Arrow repeatedly.
             other_hand = "Left" if CFG.which_hand == "Right" else "Right"
             other_present = pose.get(other_hand, {}).get("present", False)
+            # Metrics variant so we can log WHY the posture isn't matching.
+            metrics = swipe_fingers_metrics(lms)
             three_active = (
-                swipe_fingers_together(lms)
+                metrics["ok"]
                 and self._fsm.state.name == "ACTIVE"
                 and not other_present
             )
@@ -278,6 +329,21 @@ class Controller(QObject):
                 print(f"[swipe] 4-finger posture active, cx={flip_x(tcx):.3f}", flush=True)
             else:
                 self._swipe.update(now_ms, False, None)
+                # Throttled diagnostic for why the swipe posture isn't
+                # matching, when the FSM is ACTIVE (so we're in a state
+                # where swipe COULD fire).
+                if self._fsm.state.name == "ACTIVE" and not other_present:
+                    _last = getattr(self, "_last_swipe_fail_log_ms", 0.0)
+                    if now_ms - _last > 400:
+                        self._last_swipe_fail_log_ms = now_ms
+                        ext = metrics["extended"]
+                        d_im = metrics["d_im"]
+                        d_mr = metrics["d_mr"]
+                        d_rp = metrics["d_rp"]
+                        dists = (f"d_im={d_im:.2f} d_mr={d_mr:.2f} d_rp={d_rp:.2f}"
+                                 if d_im is not None else "(fingers not all extended)")
+                        print(f"[swipe-fail] reason={metrics['reason']} "
+                              f"ext={ext} {dists}", flush=True)
 
             nx, ny = landmarks_norm[INDEX_MCP]
             t_s = now_ms / 1000.0
@@ -287,22 +353,24 @@ class Controller(QObject):
             if now_ms >= self._freeze_until_ms and not three_active:
                 cx, cy = dead_zone_map(sx, sy, self._screen_w, self._screen_h)
                 obs_kwargs["cursor_px"] = (cx, cy)
-            pe = self._pinch.update(pinch_r, now_ms)
-            # Also suppress pinch events while three-finger is active.
+            # Index+thumb → FSM (single-click / drag / consecutive = dbl-click).
+            # Middle+thumb → immediate double-click (open folder, open link).
+            mr = middle_pinch_ratio(lms)
+            event, kind = self._dual_pinch.update(pinch_r, mr, now_ms)
             if three_active:
-                pe = None
+                event, kind = None, None
+            # Swallow stray pinches right after a mode transition so a hand
+            # that just re-entered frame can't register a click.
+            if now_ms < self._mode_change_pinch_mute_until_ms:
+                event, kind = None, None
+            pe = event if kind == "index" else None
             obs_kwargs["pinch_event"] = pe
             if pe == "down":
                 self._freeze_until_ms = now_ms + CFG.post_pinch_pointer_freeze_ms
-
-            # Middle-finger + thumb pinch → right-click at the cursor.
-            # Only when engaged (ACTIVE) and not doing an index-pinch drag.
-            mpe = self._mid_pinch.update(middle_pinch_ratio(lms), now_ms)
-            if (mpe == "down"
+            if (event == "down" and kind == "middle"
                     and self._fsm.state.name == "ACTIVE"
-                    and not self._pinch.active
                     and obs_kwargs.get("cursor_px") is not None):
-                self._pending_right_click = obs_kwargs["cursor_px"]
+                self._pending_double_click = obs_kwargs["cursor_px"]
 
         with self._lock:
             intents = self._fsm.step(Observation(**obs_kwargs))
@@ -310,10 +378,10 @@ class Controller(QObject):
                 intents.append(Intent(kind="switch_space", pos=None))  # type: ignore[arg-type]
                 self._pending_swipe_dir = swipe_dir
                 print(f"[swipe] firing Ctrl+{swipe_dir.upper()}", flush=True)
-            if self._pending_right_click is not None:
-                intents.append(Intent(kind="right_click",  # type: ignore[arg-type]
-                                      pos=self._pending_right_click))
-                self._pending_right_click = None
+            if self._pending_double_click is not None:
+                intents.append(Intent(kind="double_click",
+                                      pos=self._pending_double_click))
+                self._pending_double_click = None
             if self._fsm.state.name in ("IDLE", "PAUSED") and self._fsm._palm_since_ms is not None:
                 progress = min(1.0, (now_ms - self._fsm._palm_since_ms) / CFG.open_palm_hold_ms)
             elif self._fsm.state.name in ("ACTIVE", "PINCH_PENDING", "DRAGGING"):
@@ -321,7 +389,8 @@ class Controller(QObject):
             else:
                 progress = 0.0
         return (intents, landmarks_norm, pinch_r, self._fsm.state.name,
-                self._pinch.active, progress, handedness, hand_present)
+                (self._dual_pinch.active and self._dual_pinch.kind == "index"),
+                progress, handedness, hand_present)
 
     # ----- Qt main thread -----
     def _drain(self) -> None:
@@ -435,7 +504,67 @@ class Controller(QObject):
             elif i.kind == "switch_space":
                 direction = self._pending_swipe_dir or "right"
                 self._pending_swipe_dir = None
-                switch_space(direction)
+                method = CFG.space_switch_method
+                if method == "hammerspoon":
+                    # Collect visible-overlay CGWindowIDs to move in the
+                    # same Lua call as the Space switch (avoids racing
+                    # activeSpaceOnScreen during the transition).
+                    wids: list[int] = []
+                    for widget in (self._overlay, self._keyboard_overlay):
+                        if widget is None or not widget.isVisible():
+                            continue
+                        wid = getattr(widget, "window_number",
+                                      lambda: None)()
+                        if wid is not None:
+                            wids.append(wid)
+                    ok = hs_switch_and_move(direction, wids)
+                    print(f"[spaces] hammerspoon {direction} → "
+                          f"{'ok' if ok else 'FAILED'}", flush=True)
+                elif method == "gesture":
+                    ok = swipe_gesture(direction)
+                    print(f"[spaces] gesture swipe {direction} → "
+                          f"{'sent' if ok else 'FAILED'}", flush=True)
+                elif method == "private":
+                    switch_space(direction)
+                else:
+                    combo = (CFG.space_switch_hotkey_right if direction == "right"
+                             else CFG.space_switch_hotkey_left)
+                    ok = send_hotkey(combo)
+                    print(f"[spaces] {combo} → {'sent' if ok else 'FAILED'}",
+                          flush=True)
+
+    def _follow_overlays_to_current_space(self) -> None:
+        """After a Space switch, pull both overlays onto the now-active
+        Space. If the immediate attempt gets every window across, skip
+        the follow-up retry. Otherwise retry after 500ms to survive
+        the Space-switch animation."""
+        complete = self._follow_overlays_now()
+        if not complete:
+            QTimer.singleShot(500, self._follow_overlays_now)
+
+    def _follow_overlays_now(self) -> bool:
+        """Only move the currently-visible overlay — moving a hidden
+        overlay via hs.spaces.moveWindowToSpace seems to yank the
+        active Space back on Sequoia."""
+        wids: list[int] = []
+        for widget in (self._overlay, self._keyboard_overlay):
+            if widget is None or not widget.isVisible():
+                continue
+            wid = getattr(widget, "window_number", lambda: None)()
+            if wid is not None:
+                wids.append(wid)
+        complete = False
+        if wids:
+            complete = hs_move_window_ids(wids)
+        # Qt-side only on the visible overlay too.
+        for widget in (self._overlay, self._keyboard_overlay):
+            if widget is None or not widget.isVisible():
+                continue
+            try:
+                widget.follow_to_current_space()
+            except Exception as e:
+                print(f"[overlay] follow failed: {e}", flush=True)
+        return complete
 
     def shutdown(self) -> None:
         self._mouse.release_if_held()

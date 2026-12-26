@@ -77,32 +77,79 @@ class KeyboardOverlay(QWidget):
     # ----- Qt lifecycle -----
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        QTimer.singleShot(0, self._apply_macos_window_tweaks)
+        QTimer.singleShot(100, self._apply_macos_window_tweaks)
+        if not hasattr(self, "_space_fix_timer"):
+            self._space_fix_timer = QTimer(self)
+            self._space_fix_timer.setInterval(200)
+            self._space_fix_timer.timeout.connect(self._apply_macos_window_tweaks)
+            self._space_fix_timer.start()
+
+    def window_number(self) -> int | None:
+        """CGWindowID for hs.spaces.moveWindowToSpace."""
+        try:
+            import objc  # type: ignore
+            view = objc.objc_object(c_void_p=int(self.winId()))
+            nsw = view.window()
+            if nsw is None:
+                return None
+            return int(nsw.windowNumber())
+        except Exception:
+            return None
+
+    def follow_to_current_space(self) -> None:
+        """Multi-mechanism pull — Qt raise+repaint, per-widget NSWindow
+        tweaks, and orderFrontRegardless on every NSApp window."""
+        self.raise_()
+        self.repaint()
         self._apply_macos_window_tweaks()
+        try:
+            from AppKit import NSApp  # type: ignore
+            for w in NSApp.windows():
+                try:
+                    w.orderFrontRegardless()
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f"[kb-overlay] follow failed: {e}", flush=True)
 
     def _apply_macos_window_tweaks(self) -> None:
         try:
             from AppKit import (  # type: ignore
-                NSApp, NSFloatingWindowLevel,
+                NSScreenSaverWindowLevel,
                 NSWindowCollectionBehaviorCanJoinAllSpaces,
                 NSWindowCollectionBehaviorFullScreenAuxiliary,
-                NSWindowCollectionBehaviorStationary,
                 NSWindowCollectionBehaviorIgnoresCycle,
             )
+            import objc  # type: ignore
         except Exception:
             return
         behavior = (
             NSWindowCollectionBehaviorCanJoinAllSpaces
             | NSWindowCollectionBehaviorFullScreenAuxiliary
-            | NSWindowCollectionBehaviorStationary
             | NSWindowCollectionBehaviorIgnoresCycle
         )
-        for w in NSApp.windows():
-            try:
-                w.setIgnoresMouseEvents_(True)
-                w.setLevel_(NSFloatingWindowLevel)
-                w.setCollectionBehavior_(behavior)
-            except Exception:
-                pass
+        try:
+            view = objc.objc_object(c_void_p=int(self.winId()))
+            ns_window = view.window()
+        except Exception as e:
+            print(f"[kb-overlay] could not resolve NSWindow: {e}", flush=True)
+            return
+        if ns_window is None:
+            return
+        try:
+            ns_window.setIgnoresMouseEvents_(True)
+            ns_window.setLevel_(NSScreenSaverWindowLevel)
+            ns_window.setCollectionBehavior_(behavior)
+            ns_window.setHidesOnDeactivate_(False)
+            ns_window.orderFrontRegardless()
+            if not getattr(self, "_logged_tweaks", False):
+                self._logged_tweaks = True
+                print(f"[kb-overlay] keyboard: level={ns_window.level()} "
+                      f"behavior={ns_window.collectionBehavior()}",
+                      flush=True)
+        except Exception as e:
+            print(f"[kb-overlay] tweak failed: {e}", flush=True)
 
     # ----- setters -----
     def set_layout(self, layout: list[Key]) -> None:
@@ -167,12 +214,12 @@ class KeyboardOverlay(QWidget):
             rect = QRectF(kx + inset, ky + inset, kw - 2 * inset, kh - 2 * inset)
 
             bg = QColor(COL_KEY_BG)
-            # Hover highlight per hand.
+            # Hover highlight per hand — brighter so aiming is obvious.
             hovered = any(v == key.id for v in self._hover_keys.values())
             if hovered:
-                bg = QColor(COL_KEY_HOVER)
+                bg = QColor(120, 240, 180, 180)
             if self._pressed_key_id == key.id:
-                bg = QColor(140, 240, 180, 240)
+                bg = QColor(200, 255, 220, 255)
             # Mode indicators on modifier keys.
             if key.special == "shift":
                 if self._shift_mode == "caps_lock":
@@ -205,15 +252,20 @@ class KeyboardOverlay(QWidget):
             fx = bx + max(0.0, min(1.0, nx)) * bw
             fy = by + max(0.0, min(1.0, ny)) * bh
             color = COL_FINGER_L if hand == "Left" else COL_FINGER_R
-            # Halo
+            # Halo — bigger / brighter so the user can see where they're aiming.
             halo = QColor(color)
-            halo.setAlpha(60)
+            halo.setAlpha(70)
             p.setBrush(QBrush(halo))
             p.setPen(Qt.NoPen)
-            p.drawEllipse(QPointF(fx, fy), 18, 18)
+            p.drawEllipse(QPointF(fx, fy), 28, 28)
             # Core
             p.setBrush(QBrush(color))
-            p.drawEllipse(QPointF(fx, fy), 7, 7)
+            p.drawEllipse(QPointF(fx, fy), 10, 10)
+            # Crosshair tick mark — unambiguous aim point.
+            pen = QPen(QColor(255, 255, 255, 230), 2)
+            p.setPen(pen)
+            p.drawLine(QPointF(fx - 14, fy), QPointF(fx + 14, fy))
+            p.drawLine(QPointF(fx, fy - 14), QPointF(fx, fy + 14))
 
     # Mapping from the camera's normalized (x, y) directly onto bar-local
     # coordinates (0..1). The camera's full visible region is stretched to

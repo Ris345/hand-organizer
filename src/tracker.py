@@ -66,17 +66,44 @@ class Tracker:
         if not hands:
             self._on_result(HandResult(now_ms=float(timestamp_ms), hand_present=False))
             return
-        by_label: dict = {}
+        # Collect (label, landmarks) pairs preserving order.
+        labeled: list[tuple[str | None, object]] = []
         for i, lms in enumerate(hands):
             label = None
             if i < len(handed) and handed[i]:
                 label = handed[i][0].category_name
-            if label is None:
-                continue
-            # If MediaPipe hallucinates two of the same hand, keep the more
-            # confident one (first one seen is fine as a tiebreaker).
-            if label not in by_label:
-                by_label[label] = lms
+            labeled.append((label, lms))
+
+        by_label: dict = {}
+        if len(labeled) >= 2:
+            # Two hands visible — ALWAYS expose one as Left and one as Right.
+            # MediaPipe sometimes labels both the same side; in that case
+            # split them by horizontal position (leftmost → Left after the
+            # selfie mirror we apply downstream; here we pre-swap because
+            # the controller does the x-flip).
+            (l1, h1), (l2, h2) = labeled[0], labeled[1]
+            # x0 = wrist x; use that as a rough hand position.
+            x1, y1 = h1[0].x, h1[0].y
+            x2, y2 = h2[0].x, h2[0].y
+            # Guard against MediaPipe hallucinating two detections from one
+            # real hand — their wrists are nearly identical. Treat as one.
+            if ((x1 - x2) ** 2 + (y1 - y2) ** 2) ** 0.5 < 0.08:
+                label = labeled[0][0] or "Right"
+                by_label[label] = h1
+            else:
+                # In unflipped camera coords: smaller x = left side of frame
+                # = user's RIGHT hand after mirroring. Pre-swap so the final
+                # map reads in physical-hand terms (Left/Right of the user).
+                left_hand, right_hand = (h1, h2) if x1 > x2 else (h2, h1)
+                by_label["Left"] = left_hand
+                by_label["Right"] = right_hand
+        else:
+            for label, lms in labeled:
+                if label is None:
+                    continue
+                if label not in by_label:
+                    by_label[label] = lms
+
         legacy_label = next(iter(by_label), None)
         legacy_lms = by_label.get(legacy_label) if legacy_label else None
         self._on_result(HandResult(
